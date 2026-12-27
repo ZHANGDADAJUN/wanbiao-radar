@@ -25,7 +25,7 @@ RANK={'aq':3,'ah':2,'cn':1}
 OFFICIAL={'aq':f.AQ,'ah':f.AH,'cn':f.CN}
 DETAIL_KEYS='code buyer duration scope qualification method joint price_type date_warning revised_deadline time_change deadline attachments _shape _body _files'.split()
 INDEX_KEYS='title city district kind trade section published state'.split()
-ROW_KEYS=set(INDEX_KEYS+DETAIL_KEYS+'id source checked links amount change_id change_reason changed'.split())
+ROW_KEYS=set(INDEX_KEYS+DETAIL_KEYS+'id source checked links amount change_id change_reason changed next_check'.split())
 SENSITIVE=re.compile(r'(?<![0-9])1[3-9]\d{9}(?![0-9])|[\w.]+@[\w.]+|联系电话|联系人|身份证')
 def compact_json(x):return json.dumps(x,ensure_ascii=False,separators=(',',':'))
 def clean_details(info):
@@ -73,7 +73,8 @@ def issue(msg):
     return "连接"
 def collect(src,known):
     try:
-        rows,note=f.scan(src,known,pages=4)
+        # Cover earlier pages once per catalogue, then resume low-volume updates.
+        rows,note=f.scan(src,known,pages=12 if src=='cn' and not known else 4)
         if not rows:return [],'error',"空列表"
         return rows,'partial' if note else 'ok',issue(note) if note else ""
     except f.SourceError as err:
@@ -139,6 +140,7 @@ class Catalog:
             return (src=='cn' and self.state['reports'].get(r['source'],{}).get('state')=='error'
                 and not r.get('_shape') and any(a['source']=='cn' for a in r['links']))
         pending=[r for r in self.state['rows'] if relevant(r) and r['published']>=age(40)
+                 and r.get('next_check','')<=f.stamp()
                  and r.get('state')!='ended' and r.get('deadline','9999')>=f.stamp()[:16]
                  and (not r.get('checked') or r['kind']=='tender' and r['checked']<old)]
         pending.sort(key=lambda r:(bool(r.get('checked')),r['city']!='安庆市',r['kind']!='tender',
@@ -159,10 +161,12 @@ class Catalog:
                         r['change_id']=str(r['id'])+'-'+str(int(time.time()))
                         r['change_reason']='和'.join(diff)+'有变化，请到官网核对'
                 for k in [*DETAIL_KEYS,'amount']:r.pop(k,None)
+                r.pop('next_check',None)
                 r.update(extra,checked=f.stamp())
                 done+=1
             except Exception as e:
                 failures+=1
+                r['next_check']=(f.now()+dt.timedelta(hours=6)).strftime('%Y-%m-%d %H:%M:%S')
                 print(src,"detail",type(e).__name__,issue(str(e)),flush=True)
                 if any(x in str(e) for x in ['验证','限制','限流']):
                     self.state['reports'][src]['detail_retry']=(f.now()+dt.timedelta(hours=12)).strftime('%Y-%m-%d %H:%M:%S')
@@ -178,10 +182,15 @@ class Catalog:
                 if report.get('retry','')>f.stamp():
                     report.update(added=0,details=0,scanned=0)
                     continue
-                scans[src]=pool.submit(collect,src,{k[1] for k in self.ids if k[0]==src})
+                known={k[1] for k in self.ids if k[0]==src}
+                if src=='cn' and not self.state.get("national_baseline"):
+                    known=set()
+                scans[src]=pool.submit(collect,src,known)
             for src,task in scans.items():
                 batch,status,reason=task.result()
                 added=self.ingest(batch)
+                if src=='cn' and batch and (status=='ok' or reason=='页数'):
+                    self.state['national_baseline']=True
                 prior=self.state['reports'].get(src,{})
                 report=dict(last=f.stamp() if batch else prior.get('last'),state=status,scanned=len(batch),added=added,details=0)
                 if reason:report['reason']=reason
