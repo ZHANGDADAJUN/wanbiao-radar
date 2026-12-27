@@ -65,16 +65,23 @@ def previous():
     return validate(json.loads(data))
 
 def age(days):return (f.now().date()-dt.timedelta(days=days-1)).isoformat()
+def issue(msg):
+    if any(x in msg for x in ("限制访问","限流","人工验证")):return "受限"
+    if "上限" in msg:return "页数"
+    if "超时" in msg:return "超时"
+    if "未识别" in msg or "无法识别" in msg:return "格式"
+    return "连接"
 def collect(src,known):
     try:
         rows,note=f.scan(src,known,pages=4)
-        if not rows: return [],'error'
-        return rows,'partial' if note else 'ok'
+        if not rows:return [],'error',"空列表"
+        return rows,'partial' if note else 'ok',issue(note) if note else ""
     except f.SourceError as err:
         print(src,'unavailable',str(err)[:140],flush=True)
+        return [],'error',issue(str(err))
     except Exception as err:
         print(src,'unavailable',type(err).__name__,flush=True)
-    return [],'error'
+    return [],'error','连接'
 
 class Catalog:
     def __init__(self,state):
@@ -126,20 +133,24 @@ class Catalog:
                 self.ids[key]=row
         return added
     def review(self,src,deadline):
-        if src=='cn':return 0,False
         old=(f.now()-dt.timedelta(hours=12)).strftime('%Y-%m-%d %H:%M:%S')
-        pending=[r for r in self.state['rows'] if r['source']==src and r['published']>=age(40)
+        def relevant(r):
+            if r['source']==src:return True
+            return (src=='cn' and self.state['reports'].get(r['source'],{}).get('state')=='error'
+                and not r.get('_shape') and any(a['source']=='cn' for a in r['links']))
+        pending=[r for r in self.state['rows'] if relevant(r) and r['published']>=age(40)
                  and r.get('state')!='ended' and r.get('deadline','9999')>=f.stamp()[:16]
                  and (not r.get('checked') or r['kind']=='tender' and r['checked']<old)]
-        pending.sort(key=lambda r:(bool(r.get('checked')),r.get('checked',''),-int(r['published'].replace('-',''))))
+        pending.sort(key=lambda r:(bool(r.get('checked')),r['city']!='安庆市',r['kind']!='tender',
+                                    r.get('checked',''),-int(r['published'].replace('-',''))))
         done=0
         failures=0
-        for r in pending[:10]:
+        for r in pending[:8 if src=="cn" else 10]:
             if time.monotonic()>deadline:break
-            link=r['links'][0]
+            link=next(a for a in r['links'] if a['source']==src)
             try:
                 raw=f.get_detail(src,link['url'],link['uid'])
-                extra=clean_details(f.parse_detail(raw,r['kind'],r['published']))
+                extra=clean_details(f.parse_detail(raw,r['kind'],r['published'],src))
                 if not extra.get('_shape'):raise f.SourceError('正文未识别')
                 if r.get('_shape')==extra['_shape']:
                     diff=[label for key,label in [('_body','公告正文'),('_files','附件清单')] if r.get(key)!=extra.get(key)]
@@ -152,23 +163,38 @@ class Catalog:
                 done+=1
             except Exception as e:
                 failures+=1
-                if failures>=2 or any(x in str(e) for x in ['验证','限制','超时']):break
+                print(src,"detail",type(e).__name__,issue(str(e)),flush=True)
+                if any(x in str(e) for x in ['验证','限制','限流']):
+                    self.state['reports'][src]['detail_retry']=(f.now()+dt.timedelta(hours=12)).strftime('%Y-%m-%d %H:%M:%S')
+                    break
+                if failures>=2 or '超时' in str(e):break
         return done,bool(failures)
     def refresh(self):
         deadline=time.monotonic()+210
         with ThreadPoolExecutor(max_workers=3) as pool:
-            scans={src:pool.submit(collect,src,{k[1] for k in self.ids if k[0]==src}) for src in RANK}
+            scans={}
+            for src in RANK:
+                report=self.state['reports'].get(src,{})
+                if report.get('retry','')>f.stamp():
+                    report.update(added=0,details=0,scanned=0)
+                    continue
+                scans[src]=pool.submit(collect,src,{k[1] for k in self.ids if k[0]==src})
             for src,task in scans.items():
-                batch,status=task.result()
+                batch,status,reason=task.result()
                 added=self.ingest(batch)
-                last=self.state['reports'].get(src,{}).get('last')
-                self.state['reports'][src]=dict(last=f.stamp() if batch else last,state=status,scanned=len(batch),added=added,details=0)
-            reviews={a:pool.submit(self.review,a,deadline) for a,d in self.state['reports'].items() if d['state']=='ok' and a!='cn'}
+                prior=self.state['reports'].get(src,{})
+                report=dict(last=f.stamp() if batch else prior.get('last'),state=status,scanned=len(batch),added=added,details=0)
+                if reason:report['reason']=reason
+                if reason=="受限":report['retry']=(f.now()+dt.timedelta(hours=12)).strftime('%Y-%m-%d %H:%M:%S')
+                if prior.get("detail_retry","")>f.stamp():report["detail_retry"]=prior["detail_retry"]
+                self.state['reports'][src]=report
+            reviews={a:pool.submit(self.review,a,deadline) for a,d in self.state['reports'].items() if d['state']!='error'
+                and d.get('reason','') in ('','页数') and d.get('detail_retry','')<=f.stamp() and d.get('retry','')<=f.stamp()}
             for src,task in reviews.items():
                 done,failed=task.result()
                 report=self.state['reports'][src]
                 report['details']=done
-                if failed:report['state']='partial'
+                if failed:report['detail_note']='部分原文未读到'
         checked=f.stamp()
         self.state.update(checked=checked,high_id=self.nextid,at=max(v['last'] or '' for v in self.state['reports'].values()))
         rows=[r for r in self.state['rows'] if r['published']>=age(90) or r.get('deadline','')>=checked[:16]]
@@ -181,6 +207,7 @@ def publish(state,dest):
     dest.mkdir(exist_ok=True,parents=True)
     state.update(cities=f.CITIES,districts=list(f.DISTRICTS.values()),trades=f.TRADES,kinds=f.KINDS,
         sources={k:v['short'] for k,v in f.SOURCES.items()})
+    state.pop("revision",None)
     content=compact_json(state)
     version=hashlib.sha256(content.encode()).hexdigest()[:16]
     state['revision']=version

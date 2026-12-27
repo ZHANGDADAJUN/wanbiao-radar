@@ -1,5 +1,5 @@
 "use strict";
-const id="wanbiao-anhui-public-v2.0.3";
+const id="wanbiao-anhui-public-v2.1.0";
 const files=["./","./index.html","./app.css","./app.js","./icons.svg","./brand.svg","./bridge.svg","./feed.json"];
 const allowed=new Set(files.map(f=>new URL(f,self.registration.scope).pathname));
 self.addEventListener("install",ev=>ev.waitUntil((async()=>{

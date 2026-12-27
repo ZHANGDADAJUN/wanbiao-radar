@@ -90,7 +90,7 @@ async function get(url){
 const official={
   aq:"https://aqggzy.anqing.gov.cn/",
   ah:"https://ggzy.ah.gov.cn/jsgc/list",
-  cn:"https://www.ggzy.gov.cn/deal/dealList.html"
+  cn:"https://www.ggzy.gov.cn/deal/dealList.html?HEADER_DEAL_TYPE=01&DEAL_PROVINCE=340000"
 };
 const labels={aq:"安庆市公共资源交易服务网",ah:"安徽省公共资源交易监管网",cn:"全国公共资源交易平台"};
 const cnDate=()=>new Date(Date.now()+28800000).toISOString().slice(0,19).replace("T"," ");
@@ -145,10 +145,13 @@ function quickStatus(){
 }
 function sourcePanel(){
   const lines=Object.keys(official).map(k=>{
-    const row=db.reports[k]||{},flag=row.state==="error"?"连接异常":isOld(row.last)?"等待更新":row.state==="partial"?"部分更新":"正常";
-    return '<div class="srcitem"><a href="'+official[k]+'" rel="noopener noreferrer">'+labels[k]+i("ExternalLink")+'</a><b class="'+(flag==="正常"?"good":"bad")+'">'+flag+'</b><p>最近成功　'+h(row.last?.slice(0,16)||"暂无记录")+'</p></div>';
+    const row=db.reports[k]||{},flag=row.reason==="受限"?"访问受限":row.state==="error"?"连接异常":isOld(row.last)?"等待更新":row.state==="partial"?"部分更新":"正常";
+    let status=row.state==="error"?"保留上次公告，点平台名称可直接查询。":("本轮读取 "+Number(row.scanned||0)+" 条，新增 "+Number(row.added||0)+" 条。");
+    if(row.reason==="页数")status+="已到翻页上限。";
+    if(row.detail_note||row.detail_retry)status+="部分原文暂未读到。";
+    return '<div class="srcitem"><a href="'+h(official[k])+'" rel="noopener noreferrer">'+labels[k]+i("ExternalLink")+'</a><b class="'+(flag==="正常"?"good":"bad")+'">'+flag+'</b><p>最近成功　'+h(row.last?.slice(0,16)||"暂无记录")+'<br>'+h(status)+'</p></div>';
   }).join("");
-  popup.innerHTML='<div class="mask"><div class="sheet sources" role="dialog" aria-labelledby="sourcesTitle"><div class="titlebar"><h2 id="sourcesTitle">公告更新与来源</h2>'+button("close","","X","minor",'aria-label="关闭"')+'</div><p>北京时间 · '+h(db.checked?.slice(0,16))+' 核查</p>'+lines+'<div class="sourcenote">正常情况下，云端约每 30 分钟检查一次，发布可能延迟。手机和电脑无需同网，电脑关机后仍可查看。云端与电脑独立采集，手机收藏、订阅和已读记录仅保存在当前浏览器。</div><p class="fine">非官方工具，数据可能延迟或遗漏。投标前请到交易平台核对最新文件。</p>'+button("close","我知道了","","primary")+'</div></div>';
+  popup.innerHTML='<div class="mask"><div class="sheet sources" role="dialog" aria-labelledby="sourcesTitle"><div class="titlebar"><h2 id="sourcesTitle">公告更新与来源</h2>'+button("close","","X","minor",'aria-label="关闭"')+'</div><p>北京时间 · '+h(db.checked?.slice(0,16))+' 核查</p>'+lines+'<div class="sourcenote">云端约每 30 分钟检查一次，遇到访问限制时会暂停该来源，稍后重试。全国平台补充安徽工程招标、资审和文件澄清，可能遗漏地方公告。</div><p class="fine">非官方工具。各平台收录范围不同，投标前请核对官网最新文件。</p>'+button("close","我知道了","","primary")+'</div></div>';
   document.body.classList.add("freeze");
 }
 function disconnected(){
@@ -163,7 +166,11 @@ async function update(manual=false){
     if(!version.revision)throw new Error("无法读取版本");
     if(!db||version.revision!==db.revision||db.incomplete){
       const fresh=await get("./feed.json?v="+encodeURIComponent(version.revision));
-      if(!db||fresh.checked>=db.checked)setup(fresh);
+      if(!db||fresh.checked>=db.checked){
+        const pending=activeDetail&&!index.has(activeDetail);
+        setup(fresh);
+        if(pending&&index.has(activeDetail))detail(activeDetail,false);
+      }
     }else calc();
     offline=false;lastCheck=Date.now();
     if(manual)tell(db.warning?"已读取站点公告，点更新时间查看来源":before===db?.revision?"已是站点最新公告":"已读取最新公告");
@@ -351,7 +358,7 @@ async function detail(id,push=true){
      ${n.kind==="tender"?`<div class="pair facts"><div><small>${h(n.price_type||"公告金额")}</small><b class="money">${n.amount?toMoney(n.amount)+" <small>万元</small>":"见原文"}</b></div>
       <div><small>${n.corrected?"确认更正后":"原公告"}投标截止</small><b>${h(n.deadline||due(n)||"见原文")}</b></div></div>`:""}
       <div class="links">${n.links.map(l=>`<a href="${h(l.url)}" rel="noopener noreferrer">${h(db.sources[l.source])}原文 ${i("ExternalLink")}</a>`).join("")}</div>
-      <p class="fine">微信打不开官网时，可长按原文链接复制地址，在浏览器中打开。</p>
+      <p class="fine">${n.section==="招标/资审文件澄清"?"此条来自全国平台「招标/资审文件澄清」栏目，请到原文核对文件内容。":""}微信打不开官网时，可长按原文链接复制地址，在浏览器中打开。</p>
       <dl>${props.filter(([k,v])=>v).map(([k,v])=>`<div><dt>${k}</dt><dd>${h(v)}</dd></div>`).join("")}</dl>
      </div>
      ${n.attachments?.length?`<div class="article files"><h3>官网附件清单 · ${n.attachments.length} 个文件</h3>

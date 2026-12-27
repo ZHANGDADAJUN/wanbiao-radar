@@ -29,7 +29,7 @@ SOURCES = {
            "scope": "全省建筑、水利、交通、农业、其他工程招标"},
     "cn": {"name": "全国公共资源交易平台", "short": "全国平台",
            "url": CN + "/deal/dealList.html?HEADER_DEAL_TYPE=01",
-           "scope": "补充来源 · 仅安徽省工程建设招标与资格预审"}
+           "scope": "安徽省工程建设招标、资格预审和文件澄清"}
 }
 CITIES = "安庆市 合肥市 芜湖市 蚌埠市 淮南市 马鞍山市 淮北市 铜陵市 黄山市 滁州市 阜阳市 宿州市 六安市 亳州市 池州市 宣城市".split()
 DISTRICTS = {"340801": "市本级", "340822": "怀宁县", "340881": "桐城市", "340826": "宿松县",
@@ -219,14 +219,16 @@ def parse_province(data, section):
         raise SourceError("未识别到"+PROVINCE_SECTIONS[str(section)]+"列表，请检查官网栏目")
     return items
 
-def national_params(page, keyword=""):
-    params = dict(DEAL_CLASSIFY="01", DEAL_STAGE="0101", DEAL_PROVINCE="340000",
-                  SOURCE_TYPE="1", DEAL_TIME="02", PAGENUMBER=str(page))
+def national_params(page, keyword="", stage="0101"):
+    params = dict(DEAL_CLASSIFY="01", DEAL_STAGE=stage, DEAL_PROVINCE="340000",
+                  SOURCE_TYPE="1", DEAL_TIME="03", PAGENUMBER=str(page))
     if keyword:
         params["FINDTXT"] = keyword
     return params
 
-def parse_national(raw):
+def parse_national(raw,stage="0101"):
+    if stage not in ("0101","0105"):
+        raise SourceError("栏目不在工程采集范围内")
     try:
         resp = json.loads(raw)
         code = int(resp["code"])
@@ -242,19 +244,25 @@ def parse_national(raw):
         raise SourceError("全国平台未返回可识别的公告列表") from None
     items = []
     for entry in records:
-        if entry.get("province") != "340000" or entry.get("informationType") != "0101":
+        if entry.get("province") != "340000" or entry.get("informationType") != stage:
             continue
         title = title_text(entry.get("title"))
         day = valid_day(entry.get("publishTime") or "")
         path = entry.get("url") or ""
         path = path.removeprefix(CN)
-        if not re.fullmatch(r"/information/deal/html/a/340000/0101/\d{8}/[\w-]+\.html", path):
+        if not re.fullmatch(r"/information/deal/html/a/340000/"+stage+r"/\d{8}/[\w-]+\.html", path):
             continue
         if not title or not day:
             continue
         city = detect_city(entry.get("transactionSourcesPlatformText") or entry.get("cityText") or title)
-        items.append(new_item("cn", path.rsplit("/",1)[1][:-5], CN+path, title, day, city,
-                              kind=kind_for(title), section="工程建设"))
+        district=""
+        if city=="安庆市":
+            areas=[v for v in list(DISTRICTS.values())[1:] if v in title]
+            if len(areas)==1:district=areas[0]
+        kind=kind_for(title)
+        if stage=="0105" and kind!="risk":kind="change"
+        items.append(new_item("cn", path.rsplit("/",1)[1][:-5], CN+path, title, day, city,district,
+                              kind=kind, section="招标/资审文件澄清" if stage=="0105" else "工程建设"))
     if records and not items:
         raise SourceError("全国平台的省份或栏目不符合筛选条件")
     return items, pages
@@ -266,6 +274,23 @@ def get_detail(source, url, uid):
     if source == "ah" and re.fullmatch(GUID, uid):
         return load(AH+"/jsgc/newDetailSub",
                     dict(type="tender", bulletinNature="1", guid=uid, statusGuid=""))
+    if source=="cn":
+        path=up.urlsplit(url).path
+        if (not re.fullmatch(r"/information/deal/html/a/340000/(0101|0105)/\d{8}/[a-zA-Z0-9_-]+\.html",path)
+                or url!=CN+path or path.rsplit("/",1)[1][:-5].lower()!=uid):
+            raise SourceError("公告地址和平台记录不一致")
+        page=load(url,timeout=12,retry=False)
+        bodypath=path.replace("/html/a/","/html/b/")
+        switch=re.search(rb"""var\s+firstLastUrl\s*=\s*['"]([^'"]+)['"]""",page)
+        if not switch or switch[1]!=bodypath.encode():
+            raise SourceError("全国平台未给出当前公告原文")
+        raw=load(CN+bodypath,timeout=12,retry=False)
+        root=parse_html(raw)
+        body=compact("".join(root.xpath('//body//text()[not(ancestor::script) and not(ancestor::style) and not(ancestor::noscript)]')))
+        if (len(body)<90 or not re.search('招标|投标|澄清|文件编号|项目编号',body) or
+                any(x in body for x in ['验证码','暂时无法访问','访问过于频繁','访问受限'])):
+            raise SourceError("全国平台未返回完整公告正文")
+        return raw
     raise SourceError("此来源请直接查阅公告原文")
 
 def public_parts(root):
@@ -286,12 +311,14 @@ def public_parts(root):
     if listing:result["attachments"]=[f[0] for f in listing]
     return result
 
-def parse_detail(data, kind, published):
+def parse_detail(data, kind, published,source=None):
     root = parse_html(data)
     body = compact("".join(root.xpath('//body//text()[not(ancestor::script) and not(ancestor::style) and not(ancestor::noscript)]')))
     if len(body)<90 or "请输入验证码" in body:
         raise SourceError("原文未返回有效的工程公告")
     results=public_parts(root)
+    if source=="cn":
+        results={"_shape":"cn","_body":hashlib.sha256(body.encode("utf8")).hexdigest()}
     def pick(key, pattern, cap=120):
         m=re.search(pattern,body)
         if m:
@@ -391,19 +418,21 @@ def scan(source, known, pages=4, fetch=load, words=None):
                 warnings.append(section+" · "+str(e))
                 if any(k in str(e) for k in ("限制","验证","无法连接","超时")):break
     if source=="cn":
-        try:
-            for word in ([""] + (words or [])):
-                limit = min(2,pages) if word else pages
+        for stage in ("0101","0105"):
+            label="招标公告" if stage=="0101" else "文件澄清"
+            try:
+                limit=pages
                 for p in range(1,limit+1):
-                    raw=fetch(CN+"/information/pubTradingInfo/getTradList",national_params(p,word))
-                    batch, total=parse_national(raw)
+                    raw=fetch(CN+"/information/pubTradingInfo/getTradList",national_params(p,stage=stage))
+                    batch, total=parse_national(raw,stage)
                     save(batch)
                     if p>=total or not batch or all(i["uid"] in known for i in batch):
                         break
                     if p==limit:
-                        warnings.append("已达本轮翻页上限，可到官网补查")
-        except SourceError as e:
-            warnings.append(str(e))
+                        warnings.append(label+"达到翻页上限，可到官网补查")
+            except SourceError as e:
+                warnings.append(label+" · "+str(e))
+                if any(k in str(e) for k in ("限制","验证","限流","无法连接","超时")):break
     if not items and warnings:
         raise SourceError("；".join(warnings)[:300])
     return list(items.values()), "；".join(dict.fromkeys(warnings))[:300]
